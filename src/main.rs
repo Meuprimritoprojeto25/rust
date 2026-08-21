@@ -96,6 +96,26 @@ struct ApplicationEvent {
     created_at: String,
 }
 
+#[derive(FromRow)]
+struct RecruitmentTask {
+    id: i64,
+    application_id: i64,
+    candidate_name: String,
+    job_title: String,
+    title: String,
+    due_date: String,
+    owner: String,
+    priority: String,
+    status: String,
+    notes: String,
+}
+
+#[derive(FromRow)]
+struct StageMetric {
+    label: String,
+    total: i64,
+}
+
 #[derive(Deserialize)]
 struct CandidateForm {
     full_name: String,
@@ -145,6 +165,17 @@ struct InterviewForm {
     scheduled_at: String,
     interview_type: String,
     interviewer: String,
+    status: String,
+    notes: String,
+}
+
+#[derive(Deserialize)]
+struct RecruitmentTaskForm {
+    application_id: i64,
+    title: String,
+    due_date: String,
+    owner: String,
+    priority: String,
     status: String,
     notes: String,
 }
@@ -263,6 +294,12 @@ async fn main() {
         .route("/interviews/:id/edit", get(edit_interview))
         .route("/interviews/:id", post(update_interview))
         .route("/interviews/:id/delete", post(delete_interview))
+        .route("/tasks", get(tasks).post(create_task))
+        .route("/tasks/new", get(new_task))
+        .route("/tasks/:id/edit", get(edit_task))
+        .route("/tasks/:id", post(update_task))
+        .route("/tasks/:id/delete", post(delete_task))
+        .route("/reports", get(reports))
         .with_state(AppState { pool });
 
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
@@ -295,6 +332,11 @@ async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, AppErr
         sqlx::query_scalar("SELECT COUNT(*) FROM interviews WHERE status = 'Agendada'")
             .fetch_one(&state.pool)
             .await?;
+    let pending_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recruitment_tasks WHERE status IN ('Pendente', 'Em andamento')",
+    )
+    .fetch_one(&state.pool)
+    .await?;
     let recent = sqlx::query_as::<_, Application>(
         "SELECT a.id, a.candidate_id, a.job_id, c.full_name AS candidate_name, j.title AS job_title,
                 e.company_name AS employer_name, a.stage, a.notes, a.created_at
@@ -330,6 +372,7 @@ async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, AppErr
                <article><span>Vagas abertas</span><strong>{open_jobs}</strong><a href=\"/jobs\">Ver oportunidades →</a></article>
                <article><span>Em andamento</span><strong>{active_processes}</strong><a href=\"/applications\">Acompanhar etapas →</a></article>
                <article><span>Entrevistas</span><strong>{interviews}</strong><a href=\"/interviews\">Ver agenda →</a></article>
+               <article><span>Próximas ações</span><strong>{pending_tasks}</strong><a href=\"/tasks\">Organizar tarefas →</a></article>
              </section>
              <section class=\"panel\"><div class=\"section-heading\"><div><h2>Processos recentes</h2><p>Últimas movimentações registradas</p></div><a href=\"/applications\">Ver todos</a></div>
              <div class=\"table-wrap\"><table><thead><tr><th>Candidato</th><th>Vaga / Empresa</th><th>Etapa</th><th>Registro</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
@@ -636,6 +679,148 @@ async fn delete_interview(State(state): State<AppState>, Path(id): Path<i64>) ->
     Ok(Redirect::to("/interviews"))
 }
 
+async fn tasks(State(state): State<AppState>) -> Result<Html<String>, AppError> {
+    let list = task_list(&state.pool).await?;
+    let mut rows = String::new();
+    for task in list {
+        rows.push_str(&format!(
+            "<tr><td><strong>{}</strong><small>{} — {}</small></td><td>{}<small>Responsável: {}</small></td><td>{}</td><td>{}</td><td class=\"actions\"><a href=\"/tasks/{}/edit\">Editar</a>{}</td></tr>",
+            esc(&task.title), esc(&task.candidate_name), esc(&task.job_title), esc(&task.due_date),
+            esc(&task.owner), badge(&task.priority), badge(&task.status), task.id,
+            delete_form(&format!("/tasks/{}/delete", task.id))
+        ));
+    }
+    Ok(Html(list_page(
+        "Tarefas de recrutamento",
+        "Organize retornos, pareceres e próximos passos vinculados a cada processo.",
+        "/tasks/new",
+        "Nova tarefa",
+        &["Tarefa / processo", "Prazo / responsável", "Prioridade", "Situação", ""],
+        &rows,
+        5,
+    )))
+}
+
+async fn new_task(State(state): State<AppState>) -> Result<Html<String>, AppError> {
+    Ok(Html(task_form(&state.pool, None).await?))
+}
+
+async fn edit_task(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Html<String>, AppError> {
+    let item = sqlx::query_as::<_, RecruitmentTask>(
+        "SELECT t.id, t.application_id, c.full_name AS candidate_name, j.title AS job_title,
+                t.title, t.due_date, t.owner, t.priority, t.status, t.notes
+         FROM recruitment_tasks t
+         JOIN applications a ON a.id = t.application_id
+         JOIN candidates c ON c.id = a.candidate_id
+         JOIN jobs j ON j.id = a.job_id
+         WHERE t.id = ?",
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Html(task_form(&state.pool, Some(&item)).await?))
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    Form(form): Form<RecruitmentTaskForm>,
+) -> Result<Redirect, AppError> {
+    validate_task(&form)?;
+    ensure_entity(&state.pool, "application", form.application_id).await?;
+    sqlx::query(
+        "INSERT INTO recruitment_tasks (application_id, title, due_date, owner, priority, status, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(form.application_id)
+    .bind(clean(&form.title))
+    .bind(clean(&form.due_date))
+    .bind(clean(&form.owner))
+    .bind(&form.priority)
+    .bind(&form.status)
+    .bind(clean(&form.notes))
+    .execute(&state.pool)
+    .await?;
+    Ok(Redirect::to("/tasks"))
+}
+
+async fn update_task(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<RecruitmentTaskForm>,
+) -> Result<Redirect, AppError> {
+    validate_task(&form)?;
+    ensure_entity(&state.pool, "task", id).await?;
+    ensure_entity(&state.pool, "application", form.application_id).await?;
+    sqlx::query(
+        "UPDATE recruitment_tasks
+         SET application_id=?, title=?, due_date=?, owner=?, priority=?, status=?, notes=?
+         WHERE id=?",
+    )
+    .bind(form.application_id)
+    .bind(clean(&form.title))
+    .bind(clean(&form.due_date))
+    .bind(clean(&form.owner))
+    .bind(&form.priority)
+    .bind(&form.status)
+    .bind(clean(&form.notes))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Redirect::to("/tasks"))
+}
+
+async fn delete_task(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Redirect, AppError> {
+    sqlx::query("DELETE FROM recruitment_tasks WHERE id = ?")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Redirect::to("/tasks"))
+}
+
+async fn reports(State(state): State<AppState>) -> Result<Html<String>, AppError> {
+    let stages = sqlx::query_as::<_, StageMetric>(
+        "SELECT stage AS label, COUNT(*) AS total FROM applications GROUP BY stage ORDER BY total DESC, stage",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let candidate_statuses = sqlx::query_as::<_, StageMetric>(
+        "SELECT status AS label, COUNT(*) AS total FROM candidates GROUP BY status ORDER BY total DESC, status",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let total_processes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM applications")
+        .fetch_one(&state.pool)
+        .await?;
+    let hired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM applications WHERE stage = 'Contratado'",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let completed_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recruitment_tasks WHERE status = 'Concluída'",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let conversion = if total_processes == 0 {
+        "0".to_string()
+    } else {
+        format!("{:.1}", hired as f64 * 100.0 / total_processes as f64)
+    };
+    let stage_rows = metric_rows(&stages);
+    let candidate_rows = metric_rows(&candidate_statuses);
+    Ok(Html(layout(
+        "Relatórios",
+        &format!(
+            "<section class=\"page-title\"><div><p class=\"eyebrow\">INDICADORES DA OPERAÇÃO</p><h1>Relatórios de recrutamento</h1><p>Acompanhe o funil de seleção, disponibilidade da base e execução do time.</p></div><a class=\"button\" href=\"/tasks/new\">+ Registrar tarefa</a></section>
+             <section class=\"metrics\"><article><span>Processos cadastrados</span><strong>{total_processes}</strong><a href=\"/applications\">Ver processos →</a></article><article><span>Contratações</span><strong>{hired}</strong><a href=\"/applications\">Ver resultados →</a></article><article><span>Conversão</span><strong>{conversion}%</strong><a href=\"/applications\">Analisar funil →</a></article><article><span>Tarefas concluídas</span><strong>{completed_tasks}</strong><a href=\"/tasks\">Ver tarefas →</a></article></section>
+             <section class=\"report-grid\"><section class=\"panel\"><div class=\"section-heading\"><div><h2>Funil por etapa</h2><p>Distribuição atual dos processos seletivos.</p></div></div>{stage_rows}</section><section class=\"panel\"><div class=\"section-heading\"><div><h2>Disponibilidade de talentos</h2><p>Composição da base de candidatos.</p></div></div>{candidate_rows}</section></section>"
+        ),
+    )))
+}
+
 async fn job_list(pool: &SqlitePool) -> Result<Vec<Job>, AppError> {
     Ok(sqlx::query_as::<_, Job>(
         "SELECT j.id, j.employer_id, e.company_name AS employer_name, j.title, j.location, j.contract_type, j.salary_range, j.status, j.description, j.created_at
@@ -657,6 +842,21 @@ async fn interview_list(pool: &SqlitePool) -> Result<Vec<Interview>, AppError> {
          FROM interviews i JOIN applications a ON a.id=i.application_id JOIN candidates c ON c.id=a.candidate_id JOIN jobs j ON j.id=a.job_id
          ORDER BY i.scheduled_at",
     ).fetch_all(pool).await?)
+}
+
+async fn task_list(pool: &SqlitePool) -> Result<Vec<RecruitmentTask>, AppError> {
+    Ok(sqlx::query_as::<_, RecruitmentTask>(
+        "SELECT t.id, t.application_id, c.full_name AS candidate_name, j.title AS job_title,
+                t.title, t.due_date, t.owner, t.priority, t.status, t.notes
+         FROM recruitment_tasks t
+         JOIN applications a ON a.id = t.application_id
+         JOIN candidates c ON c.id = a.candidate_id
+         JOIN jobs j ON j.id = a.job_id
+         ORDER BY CASE t.status WHEN 'Pendente' THEN 0 WHEN 'Em andamento' THEN 1 ELSE 2 END,
+                  t.due_date, t.id",
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 fn candidate_form(item: Option<&Candidate>) -> String {
@@ -797,6 +997,87 @@ async fn interview_form(pool: &SqlitePool, item: Option<&Interview>) -> Result<S
     )))
 }
 
+async fn task_form(
+    pool: &SqlitePool,
+    item: Option<&RecruitmentTask>,
+) -> Result<String, AppError> {
+    let processes = application_list(pool).await?;
+    let selected_process = item.map(|task| task.application_id).unwrap_or(0);
+    let process_options = processes
+        .iter()
+        .map(|application| {
+            format!(
+                "<option value=\"{}\" {}>{} — {} ({})</option>",
+                application.id,
+                if application.id == selected_process {
+                    "selected"
+                } else {
+                    ""
+                },
+                esc(&application.candidate_name),
+                esc(&application.job_title),
+                esc(&application.stage)
+            )
+        })
+        .collect::<String>();
+    let (action, title, submit) = match item {
+        Some(task) => (
+            format!("/tasks/{}", task.id),
+            "Editar tarefa de recrutamento",
+            "Salvar alterações",
+        ),
+        None => (
+            "/tasks".to_string(),
+            "Nova tarefa de recrutamento",
+            "Criar tarefa",
+        ),
+    };
+    let title_value = item.map(|task| task.title.as_str()).unwrap_or("");
+    let due_date = item.map(|task| task.due_date.as_str()).unwrap_or("");
+    let owner = item.map(|task| task.owner.as_str()).unwrap_or("");
+    let priority = item.map(|task| task.priority.as_str()).unwrap_or("Média");
+    let status = item.map(|task| task.status.as_str()).unwrap_or("Pendente");
+    let notes = item.map(|task| task.notes.as_str()).unwrap_or("");
+    Ok(form_page(
+        title,
+        "/tasks",
+        &format!(
+            "<form method=\"post\" action=\"{action}\" class=\"form-grid\"><label class=\"wide\">Processo seletivo<select required name=\"application_id\"><option value=\"\" disabled {}>Selecione um processo</option>{process_options}</select></label>
+            <label class=\"wide\">Tarefa<input required name=\"title\" maxlength=\"220\" placeholder=\"Ex.: Retornar para o candidato\" value=\"{}\"></label>
+            <label>Prazo<input required type=\"date\" name=\"due_date\" value=\"{}\"></label><label>Responsável<input required name=\"owner\" maxlength=\"160\" value=\"{}\"></label>
+            <label>Prioridade<select name=\"priority\">{}</select></label><label>Situação<select name=\"status\">{}</select></label>
+            <label class=\"wide\">Contexto / observações<textarea name=\"notes\">{}</textarea></label>
+            <div class=\"form-actions wide\"><a href=\"/tasks\">Cancelar</a><button class=\"button\">{submit}</button></div></form>",
+            if selected_process == 0 { "selected" } else { "" },
+            esc(title_value),
+            esc(due_date),
+            esc(owner),
+            options(&["Baixa", "Média", "Alta"], priority),
+            options(&["Pendente", "Em andamento", "Concluída", "Cancelada"], status),
+            esc(notes)
+        ),
+    ))
+}
+
+fn metric_rows(metrics: &[StageMetric]) -> String {
+    if metrics.is_empty() {
+        return "<p class=\"muted\">Ainda não há dados suficientes para este indicador.</p>".to_string();
+    }
+    let total = metrics.iter().map(|metric| metric.total).sum::<i64>().max(1);
+    let rows = metrics
+        .iter()
+        .map(|metric| {
+            let percent = metric.total * 100 / total;
+            format!(
+                "<div class=\"metric-row\"><div><strong>{}</strong><small>{} registros</small></div><div class=\"progress\"><span style=\"width:{percent}%\"></span></div><b>{percent}%</b></div>",
+                esc(&metric.label),
+                metric.total
+            )
+        })
+        .collect::<String>();
+    format!("<div class=\"metric-rows\">{rows}</div>")
+}
+
 fn list_page(title: &str, description: &str, add_url: &str, add_label: &str, headers: &[&str], rows: &str, colspan: usize) -> String {
     let table_headers = headers.iter().map(|h| format!("<th>{h}</th>")).collect::<String>();
     let content = if rows.is_empty() { format!("<tr><td colspan=\"{colspan}\" class=\"muted\">Nenhum registro encontrado. Use o botão acima para começar.</td></tr>") } else { rows.to_string() };
@@ -809,7 +1090,7 @@ fn form_page(title: &str, back: &str, form: &str) -> String {
 
 fn layout(title: &str, content: &str) -> String {
     format!("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} | TalentFlow</title><style>
-    :root{{--navy:#102a43;--blue:#1368ce;--sky:#eaf4ff;--ink:#1f2937;--muted:#6b7280;--line:#e5eaf0;--bg:#f6f8fb;--green:#e7f7ee;--amber:#fff4dd}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}}.shell{{display:grid;grid-template-columns:244px 1fr;min-height:100vh}}aside{{background:var(--navy);color:#dbeafe;padding:28px 16px;display:flex;flex-direction:column}}.brand{{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800;color:white;padding:0 10px 30px}}.brand b{{display:grid;place-items:center;background:#38bdf8;color:#082f49;border-radius:8px;width:30px;height:30px}}.brand small{{display:block;color:#91a8c2;font-size:10px;letter-spacing:1px;font-weight:700}}nav{{display:grid;gap:5px}}nav a{{color:#c5d5e8;text-decoration:none;padding:11px 12px;border-radius:7px;font-size:14px}}nav a:hover{{background:#1d4269;color:white}}.side-note{{margin-top:auto;border-top:1px solid #284969;padding:20px 10px 0;font-size:12px;color:#91a8c2;line-height:1.5}}main{{padding:42px;max-width:1500px;width:100%;margin:auto}}h1,h2,p{{margin-top:0}}h1{{font-size:29px;letter-spacing:-.6px;margin-bottom:8px;color:#172b4d}}h2{{font-size:18px;margin-bottom:4px}}p{{color:var(--muted);line-height:1.55}}.eyebrow{{font-size:11px;font-weight:800;letter-spacing:1.25px;color:var(--blue);margin-bottom:7px}}.hero,.page-title{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;margin-bottom:28px}}.hero{{background:linear-gradient(115deg,#e7f3ff,#f9fcff);border:1px solid #d9eafd;border-radius:14px;padding:28px 30px}}.hero h1{{font-size:28px}}.button{{display:inline-block;align-self:center;white-space:nowrap;border:0;border-radius:7px;background:var(--blue);color:white;text-decoration:none;padding:10px 15px;font-size:14px;font-weight:700;cursor:pointer}}.button:hover{{background:#0d56aa}}.metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:26px}}.metrics article,.panel{{background:white;border:1px solid var(--line);border-radius:10px}}.metrics article{{padding:19px}}.metrics span{{display:block;color:var(--muted);font-size:13px}}.metrics strong{{display:block;font-size:30px;color:#172b4d;margin:5px 0 10px}}.metrics a,.section-heading a,.actions a,.subtle-link{{color:var(--blue);font-size:13px;text-decoration:none;font-weight:650}}.panel{{padding:22px}}.section-heading{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}}.section-heading p{{font-size:13px;margin:0}}.table-wrap{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:13px;min-width:680px}}th{{color:#667085;text-align:left;background:#f8fafc;font-size:11px;letter-spacing:.4px;text-transform:uppercase;padding:11px 12px;border-bottom:1px solid var(--line)}}td{{padding:13px 12px;border-bottom:1px solid #edf0f4;vertical-align:middle}}tbody tr:last-child td{{border-bottom:0}}td strong{{display:block;color:#27364d;font-size:13px}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:3px}}.badge{{display:inline-block;padding:4px 8px;border-radius:20px;background:var(--sky);color:#1253a0;font-size:11px;font-weight:750}}.actions{{white-space:nowrap}}.delete-form{{display:inline}}.delete-form button,.link-button{{border:0;background:transparent;color:#c2413b;cursor:pointer;font:inherit;font-size:13px;margin-left:10px;padding:0}}.inline-form{{display:flex;align-items:center;gap:4px}}.inline-form select{{min-width:95px;padding:5px;font-size:12px}}.link-button{{color:var(--blue);margin:0;font-weight:650}}.muted{{color:var(--muted);text-align:center;padding:30px}}.form-panel{{max-width:850px}}.form-grid{{display:grid;grid-template-columns:1fr 1fr;gap:17px}}label{{font-size:13px;font-weight:700;color:#374151;display:grid;gap:7px}}label.wide,.wide{{grid-column:1 / -1}}input,select,textarea{{width:100%;border:1px solid #cfd8e3;border-radius:6px;padding:10px 11px;font:inherit;font-size:14px;color:#1f2937;background:white}}textarea{{min-height:100px;resize:vertical}}input:focus,select:focus,textarea:focus{{outline:2px solid #b9dcff;border-color:#4a9af0}}.form-actions{{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin-top:5px}}.form-actions a{{color:var(--muted);font-size:14px;text-decoration:none}}.history{{border-top:1px solid var(--line);margin-top:28px;padding-top:24px}}.history ul{{list-style:none;padding:0;margin:0;display:grid;gap:10px}}.history li{{display:flex;justify-content:space-between;gap:16px;background:#f8fafc;border:1px solid #edf0f4;border-radius:8px;padding:12px 14px}}.history li p{{margin:4px 0 0;font-size:13px}}.history li small{{display:block;color:var(--muted);font-size:11px;margin-top:5px;text-align:right}}.empty{{max-width:620px;background:white;border:1px solid var(--line);margin:80px auto;padding:35px;border-radius:10px}}@media(max-width:900px){{.shell{{display:block}}aside{{padding:14px;display:block}}.brand{{padding:0 0 12px}}nav{{display:flex;overflow:auto}}nav a{{white-space:nowrap}}.side-note{{display:none}}main{{padding:24px 16px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}@media(max-width:560px){{.metrics{{grid-template-columns:1fr}}.hero,.page-title{{display:block}}.hero .button,.page-title .button,.subtle-link{{margin-top:12px}}.form-grid{{grid-template-columns:1fr}}label.wide,.wide{{grid-column:auto}}.panel{{padding:14px}}.history li{{display:block}}.history li small{{text-align:left}}}}</style></head><body><div class=\"shell\"><aside><div class=\"brand\"><b>TF</b><div>TalentFlow<small>AGÊNCIA DE EMPREGOS</small></div></div><nav><a href=\"/\">▦ &nbsp; Painel</a><a href=\"/candidates\">♙ &nbsp; Candidatos</a><a href=\"/employers\">▣ &nbsp; Empresas</a><a href=\"/jobs\">▤ &nbsp; Vagas</a><a href=\"/applications\">◎ &nbsp; Processos seletivos</a><a href=\"/interviews\">◷ &nbsp; Entrevistas</a></nav><div class=\"side-note\">Gestão integrada de talentos<br>e oportunidades.</div></aside><main>{content}</main></div></body></html>")
+    :root{{--navy:#102a43;--blue:#1368ce;--sky:#eaf4ff;--ink:#1f2937;--muted:#6b7280;--line:#e5eaf0;--bg:#f6f8fb;--green:#e7f7ee;--amber:#fff4dd}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}}.shell{{display:grid;grid-template-columns:244px 1fr;min-height:100vh}}aside{{background:var(--navy);color:#dbeafe;padding:28px 16px;display:flex;flex-direction:column}}.brand{{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800;color:white;padding:0 10px 30px}}.brand b{{display:grid;place-items:center;background:#38bdf8;color:#082f49;border-radius:8px;width:30px;height:30px}}.brand small{{display:block;color:#91a8c2;font-size:10px;letter-spacing:1px;font-weight:700}}nav{{display:grid;gap:5px}}nav a{{color:#c5d5e8;text-decoration:none;padding:11px 12px;border-radius:7px;font-size:14px}}nav a:hover{{background:#1d4269;color:white}}.side-note{{margin-top:auto;border-top:1px solid #284969;padding:20px 10px 0;font-size:12px;color:#91a8c2;line-height:1.5}}main{{padding:42px;max-width:1500px;width:100%;margin:auto}}h1,h2,p{{margin-top:0}}h1{{font-size:29px;letter-spacing:-.6px;margin-bottom:8px;color:#172b4d}}h2{{font-size:18px;margin-bottom:4px}}p{{color:var(--muted);line-height:1.55}}.eyebrow{{font-size:11px;font-weight:800;letter-spacing:1.25px;color:var(--blue);margin-bottom:7px}}.hero,.page-title{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;margin-bottom:28px}}.hero{{background:linear-gradient(115deg,#e7f3ff,#f9fcff);border:1px solid #d9eafd;border-radius:14px;padding:28px 30px}}.hero h1{{font-size:28px}}.button{{display:inline-block;align-self:center;white-space:nowrap;border:0;border-radius:7px;background:var(--blue);color:white;text-decoration:none;padding:10px 15px;font-size:14px;font-weight:700;cursor:pointer}}.button:hover{{background:#0d56aa}}.metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:26px}}.metrics article,.panel{{background:white;border:1px solid var(--line);border-radius:10px}}.metrics article{{padding:19px}}.metrics span{{display:block;color:var(--muted);font-size:13px}}.metrics strong{{display:block;font-size:30px;color:#172b4d;margin:5px 0 10px}}.metrics a,.section-heading a,.actions a,.subtle-link{{color:var(--blue);font-size:13px;text-decoration:none;font-weight:650}}.panel{{padding:22px}}.section-heading{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}}.section-heading p{{font-size:13px;margin:0}}.table-wrap{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:13px;min-width:680px}}th{{color:#667085;text-align:left;background:#f8fafc;font-size:11px;letter-spacing:.4px;text-transform:uppercase;padding:11px 12px;border-bottom:1px solid var(--line)}}td{{padding:13px 12px;border-bottom:1px solid #edf0f4;vertical-align:middle}}tbody tr:last-child td{{border-bottom:0}}td strong{{display:block;color:#27364d;font-size:13px}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:3px}}.badge{{display:inline-block;padding:4px 8px;border-radius:20px;background:var(--sky);color:#1253a0;font-size:11px;font-weight:750}}.actions{{white-space:nowrap}}.delete-form{{display:inline}}.delete-form button,.link-button{{border:0;background:transparent;color:#c2413b;cursor:pointer;font:inherit;font-size:13px;margin-left:10px;padding:0}}.inline-form{{display:flex;align-items:center;gap:4px}}.inline-form select{{min-width:95px;padding:5px;font-size:12px}}.link-button{{color:var(--blue);margin:0;font-weight:650}}.muted{{color:var(--muted);text-align:center;padding:30px}}.form-panel{{max-width:850px}}.form-grid{{display:grid;grid-template-columns:1fr 1fr;gap:17px}}label{{font-size:13px;font-weight:700;color:#374151;display:grid;gap:7px}}label.wide,.wide{{grid-column:1 / -1}}input,select,textarea{{width:100%;border:1px solid #cfd8e3;border-radius:6px;padding:10px 11px;font:inherit;font-size:14px;color:#1f2937;background:white}}textarea{{min-height:100px;resize:vertical}}input:focus,select:focus,textarea:focus{{outline:2px solid #b9dcff;border-color:#4a9af0}}.form-actions{{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin-top:5px}}.form-actions a{{color:var(--muted);font-size:14px;text-decoration:none}}.history{{border-top:1px solid var(--line);margin-top:28px;padding-top:24px}}.history ul{{list-style:none;padding:0;margin:0;display:grid;gap:10px}}.history li{{display:flex;justify-content:space-between;gap:16px;background:#f8fafc;border:1px solid #edf0f4;border-radius:8px;padding:12px 14px}}.history li p{{margin:4px 0 0;font-size:13px}}.history li small{{display:block;color:var(--muted);font-size:11px;margin-top:5px;text-align:right}}.report-grid{{display:grid;grid-template-columns:1fr 1fr;gap:20px}}.metric-rows{{display:grid;gap:16px}}.metric-row{{display:grid;grid-template-columns:145px 1fr 38px;gap:12px;align-items:center;font-size:12px}}.metric-row strong{{display:block;font-size:13px;color:#27364d}}.metric-row small{{color:var(--muted)}}.metric-row b{{text-align:right;color:#475467}}.progress{{height:8px;border-radius:8px;background:#edf3fa;overflow:hidden}}.progress span{{display:block;height:100%;border-radius:inherit;background:#2f80d9}}.empty{{max-width:620px;background:white;border:1px solid var(--line);margin:80px auto;padding:35px;border-radius:10px}}@media(max-width:900px){{.shell{{display:block}}aside{{padding:14px;display:block}}.brand{{padding:0 0 12px}}nav{{display:flex;overflow:auto}}nav a{{white-space:nowrap}}.side-note{{display:none}}main{{padding:24px 16px}}.metrics{{grid-template-columns:repeat(2,1fr)}}.report-grid{{grid-template-columns:1fr}}}}@media(max-width:560px){{.metrics{{grid-template-columns:1fr}}.hero,.page-title{{display:block}}.hero .button,.page-title .button,.subtle-link{{margin-top:12px}}.form-grid{{grid-template-columns:1fr}}label.wide,.wide{{grid-column:auto}}.panel{{padding:14px}}.history li{{display:block}}.history li small{{text-align:left}}.metric-row{{grid-template-columns:110px 1fr 34px}}}}</style></head><body><div class=\"shell\"><aside><div class=\"brand\"><b>TF</b><div>TalentFlow<small>AGÊNCIA DE EMPREGOS</small></div></div><nav><a href=\"/\">▦ &nbsp; Painel</a><a href=\"/candidates\">♙ &nbsp; Candidatos</a><a href=\"/employers\">▣ &nbsp; Empresas</a><a href=\"/jobs\">▤ &nbsp; Vagas</a><a href=\"/applications\">◎ &nbsp; Processos seletivos</a><a href=\"/interviews\">◷ &nbsp; Entrevistas</a><a href=\"/tasks\">✓ &nbsp; Tarefas</a><a href=\"/reports\">◫ &nbsp; Relatórios</a></nav><div class=\"side-note\">Gestão integrada de talentos<br>e oportunidades.</div></aside><main>{content}</main></div></body></html>")
 }
 
 fn required(values: &[&str]) -> Result<(), AppError> {
@@ -971,6 +1252,41 @@ fn validate_interview(form: &InterviewForm) -> Result<(), AppError> {
     choice(&form.status, &["Agendada", "Realizada", "Cancelada"])
 }
 
+fn validate_task(form: &RecruitmentTaskForm) -> Result<(), AppError> {
+    if form.application_id <= 0 {
+        return Err(AppError::Validation(
+            "Selecione um processo seletivo válido para a tarefa.".to_string(),
+        ));
+    }
+    required(&[&form.title, &form.due_date, &form.owner])?;
+    if !is_valid_date(&form.due_date) {
+        return Err(AppError::Validation(
+            "Informe uma data de prazo válida.".to_string(),
+        ));
+    }
+    validate_text_limits(&[
+        (&form.title, "tarefa", 220),
+        (&form.owner, "responsável", 160),
+        (&form.notes, "observações", 4_000),
+    ])?;
+    choice(&form.priority, &["Baixa", "Média", "Alta"])?;
+    choice(
+        &form.status,
+        &["Pendente", "Em andamento", "Concluída", "Cancelada"],
+    )
+}
+
+fn is_valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+}
+
 async fn ensure_entity(pool: &SqlitePool, entity: &str, id: i64) -> Result<(), AppError> {
     if id <= 0 {
         return Err(AppError::Validation("Registro inválido.".to_string()));
@@ -981,6 +1297,7 @@ async fn ensure_entity(pool: &SqlitePool, entity: &str, id: i64) -> Result<(), A
         "job" => "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)",
         "application" => "SELECT EXISTS(SELECT 1 FROM applications WHERE id = ?)",
         "interview" => "SELECT EXISTS(SELECT 1 FROM interviews WHERE id = ?)",
+        "task" => "SELECT EXISTS(SELECT 1 FROM recruitment_tasks WHERE id = ?)",
         _ => return Err(AppError::Validation("Tipo de registro inválido.".to_string())),
     };
     let exists: i64 = sqlx::query_scalar(statement).bind(id).fetch_one(pool).await?;
@@ -1077,5 +1394,41 @@ async fn seed_demo_data(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
     sqlx::query("INSERT OR IGNORE INTO interviews (application_id, scheduled_at, interview_type, interviewer, status, notes) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(ana_application).bind("2025-01-15T14:30").bind("Entrevista online").bind("Marina Costa").bind("Agendada").bind("Enviar convite de videochamada antes da reunião.").execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO recruitment_tasks (application_id, title, due_date, owner, priority, status, notes)
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (
+             SELECT 1 FROM recruitment_tasks WHERE application_id = ? AND title = ?
+         )",
+    )
+    .bind(ana_application)
+    .bind("Confirmar presença na entrevista")
+    .bind("2025-01-14")
+    .bind("Marina Costa")
+    .bind("Alta")
+    .bind("Pendente")
+    .bind("Confirmar o recebimento do convite e a disponibilidade da candidata.")
+    .bind(ana_application)
+    .bind("Confirmar presença na entrevista")
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO recruitment_tasks (application_id, title, due_date, owner, priority, status, notes)
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (
+             SELECT 1 FROM recruitment_tasks WHERE application_id = ? AND title = ?
+         )",
+    )
+    .bind(carlos_application)
+    .bind("Retornar sobre disponibilidade")
+    .bind("2025-01-13")
+    .bind("Rafael Lima")
+    .bind("Média")
+    .bind("Em andamento")
+    .bind("Registrar a data possível para a primeira conversa com o cliente.")
+    .bind(carlos_application)
+    .bind("Retornar sobre disponibilidade")
+    .execute(pool)
+    .await?;
     Ok(())
 }
