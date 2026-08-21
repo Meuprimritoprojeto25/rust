@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-    FromRow, SqlitePool,
+    FromRow, SqliteConnection, SqlitePool,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -88,6 +88,14 @@ struct Interview {
     notes: String,
 }
 
+#[derive(FromRow)]
+struct ApplicationEvent {
+    stage: String,
+    event_type: String,
+    details: String,
+    created_at: String,
+}
+
 #[derive(Deserialize)]
 struct CandidateForm {
     full_name: String,
@@ -145,11 +153,16 @@ struct InterviewForm {
 enum AppError {
     Database(sqlx::Error),
     Validation(String),
+    NotFound,
 }
 
 impl From<sqlx::Error> for AppError {
     fn from(error: sqlx::Error) -> Self {
-        Self::Database(error)
+        if matches!(&error, sqlx::Error::RowNotFound) {
+            Self::NotFound
+        } else {
+            Self::Database(error)
+        }
     }
 }
 
@@ -157,7 +170,18 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let message = match self {
             Self::Database(error) => {
+                let is_constraint_error = error.as_database_error().is_some();
                 eprintln!("database error: {error}");
+                if is_constraint_error {
+                    return (
+                        StatusCode::CONFLICT,
+                        Html(layout(
+                            "Conflito de dados",
+                            "<section class=\"empty\"><h1>Não foi possível salvar</h1><p>Já existe um cadastro com estes dados ou a operação viola uma regra de relacionamento. Revise as informações e tente novamente.</p><a class=\"button\" href=\"/\">Voltar ao painel</a></section>",
+                        )),
+                    )
+                        .into_response();
+                }
                 "Não foi possível concluir a operação. Verifique os dados informados e tente novamente."
             }
             Self::Validation(message) => return (
@@ -167,6 +191,14 @@ impl IntoResponse for AppError {
                     &format!("<section class=\"empty\"><h1>Revise o cadastro</h1><p>{}</p><a class=\"button\" href=\"/\">Voltar ao painel</a></section>", esc(&message)),
                 )),
             ).into_response(),
+            Self::NotFound => return (
+                StatusCode::NOT_FOUND,
+                Html(layout(
+                    "Registro não encontrado",
+                    "<section class=\"empty\"><h1>Registro não encontrado</h1><p>O item solicitado não existe mais ou foi removido.</p><a class=\"button\" href=\"/\">Voltar ao painel</a></section>",
+                )),
+            )
+                .into_response(),
         };
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -205,6 +237,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(dashboard))
+        .route("/health", get(health))
         .route("/candidates", get(candidates).post(create_candidate))
         .route("/candidates/new", get(new_candidate))
         .route("/candidates/:id/edit", get(edit_candidate))
@@ -239,6 +272,11 @@ async fn main() {
         .expect("não foi possível iniciar o servidor HTTP");
     println!("Agência de Empregos disponível em http://{host}:{port}");
     axum::serve(listener, app).await.expect("servidor interrompido");
+}
+
+async fn health(State(state): State<AppState>) -> Result<StatusCode, AppError> {
+    let _: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&state.pool).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, AppError> {
@@ -502,8 +540,18 @@ async fn create_application(State(state): State<AppState>, Form(form): Form<Appl
     validate_application(&form)?;
     ensure_entity(&state.pool, "candidate", form.candidate_id).await?;
     ensure_entity(&state.pool, "job", form.job_id).await?;
-    sqlx::query("INSERT INTO applications (candidate_id, job_id, stage, notes) VALUES (?, ?, ?, ?)")
-        .bind(form.candidate_id).bind(form.job_id).bind(form.stage).bind(clean(&form.notes)).execute(&state.pool).await?;
+    let mut transaction = state.pool.begin().await?;
+    let result = sqlx::query("INSERT INTO applications (candidate_id, job_id, stage, notes) VALUES (?, ?, ?, ?)")
+        .bind(form.candidate_id).bind(form.job_id).bind(&form.stage).bind(clean(&form.notes))
+        .execute(&mut *transaction).await?;
+    add_application_event(
+        &mut *transaction,
+        result.last_insert_rowid(),
+        &form.stage,
+        "Criado",
+        "Processo seletivo criado.",
+    ).await?;
+    transaction.commit().await?;
     Ok(Redirect::to("/applications"))
 }
 
@@ -512,8 +560,22 @@ async fn update_application(State(state): State<AppState>, Path(id): Path<i64>, 
     ensure_entity(&state.pool, "application", id).await?;
     ensure_entity(&state.pool, "candidate", form.candidate_id).await?;
     ensure_entity(&state.pool, "job", form.job_id).await?;
+    let mut transaction = state.pool.begin().await?;
+    let previous_stage: String = sqlx::query_scalar("SELECT stage FROM applications WHERE id = ?")
+        .bind(id).fetch_one(&mut *transaction).await?;
     sqlx::query("UPDATE applications SET candidate_id=?, job_id=?, stage=?, notes=? WHERE id=?")
-        .bind(form.candidate_id).bind(form.job_id).bind(form.stage).bind(clean(&form.notes)).bind(id).execute(&state.pool).await?;
+        .bind(form.candidate_id).bind(form.job_id).bind(&form.stage).bind(clean(&form.notes)).bind(id)
+        .execute(&mut *transaction).await?;
+    if previous_stage != form.stage {
+        add_application_event(
+            &mut *transaction,
+            id,
+            &form.stage,
+            "Etapa alterada",
+            &format!("Etapa alterada de {previous_stage} para {}.", form.stage),
+        ).await?;
+    }
+    transaction.commit().await?;
     Ok(Redirect::to("/applications"))
 }
 
@@ -662,16 +724,50 @@ async fn application_form(pool: &SqlitePool, item: Option<&Application>) -> Resu
     };
     let stage = item.map(|a| a.stage.as_str()).unwrap_or("Triagem");
     let notes = item.map(|a| a.notes.as_str()).unwrap_or("");
+    let history = match item {
+        Some(application) => application_history(pool, application.id).await?,
+        None => String::new(),
+    };
     Ok(form_page(&title, "/applications", &format!(
         "<form method=\"post\" action=\"{action}\" class=\"form-grid\"><label class=\"wide\">Candidato<select required name=\"candidate_id\"><option value=\"\" disabled {}>Selecione um candidato</option>{candidate_options}</select></label>
         <label class=\"wide\">Vaga<select required name=\"job_id\"><option value=\"\" disabled {}>Selecione uma vaga</option>{job_options}</select></label>
         <label>Etapa inicial<select name=\"stage\">{}</select></label><label class=\"wide\">Observações<textarea name=\"notes\">{}</textarea></label>
-        <div class=\"form-actions wide\"><a href=\"/applications\">Cancelar</a><button class=\"button\">{submit}</button></div></form>",
+        <div class=\"form-actions wide\"><a href=\"/applications\">Cancelar</a><button class=\"button\">{submit}</button></div></form>{history}",
         if selected_candidate == 0 {"selected"} else {""},
         if selected_job == 0 {"selected"} else {""},
         options(&["Triagem", "Entrevista", "Proposta", "Contratado", "Recusado"], stage),
         esc(notes)
     )))
+}
+
+async fn application_history(pool: &SqlitePool, application_id: i64) -> Result<String, AppError> {
+    let events = sqlx::query_as::<_, ApplicationEvent>(
+        "SELECT stage, event_type, details, created_at
+         FROM application_events WHERE application_id = ? ORDER BY id DESC",
+    )
+    .bind(application_id)
+    .fetch_all(pool)
+    .await?;
+
+    if events.is_empty() {
+        return Ok("<section class=\"history\"><h2>Histórico do processo</h2><p>Nenhuma movimentação registrada para este processo.</p></section>".to_string());
+    }
+
+    let items = events
+        .iter()
+        .map(|event| {
+            format!(
+                "<li><div><strong>{}</strong><p>{}</p></div><div><span class=\"badge\">{}</span><small>{}</small></div></li>",
+                esc(&event.event_type),
+                esc(&event.details),
+                esc(&event.stage),
+                esc(&event.created_at),
+            )
+        })
+        .collect::<String>();
+    Ok(format!(
+        "<section class=\"history\"><div class=\"section-heading\"><div><h2>Histórico do processo</h2><p>Etapas registradas de forma auditável.</p></div></div><ul>{items}</ul></section>"
+    ))
 }
 
 async fn interview_form(pool: &SqlitePool, item: Option<&Interview>) -> Result<String, AppError> {
@@ -713,7 +809,7 @@ fn form_page(title: &str, back: &str, form: &str) -> String {
 
 fn layout(title: &str, content: &str) -> String {
     format!("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} | TalentFlow</title><style>
-    :root{{--navy:#102a43;--blue:#1368ce;--sky:#eaf4ff;--ink:#1f2937;--muted:#6b7280;--line:#e5eaf0;--bg:#f6f8fb;--green:#e7f7ee;--amber:#fff4dd}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}}.shell{{display:grid;grid-template-columns:244px 1fr;min-height:100vh}}aside{{background:var(--navy);color:#dbeafe;padding:28px 16px;display:flex;flex-direction:column}}.brand{{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800;color:white;padding:0 10px 30px}}.brand b{{display:grid;place-items:center;background:#38bdf8;color:#082f49;border-radius:8px;width:30px;height:30px}}.brand small{{display:block;color:#91a8c2;font-size:10px;letter-spacing:1px;font-weight:700}}nav{{display:grid;gap:5px}}nav a{{color:#c5d5e8;text-decoration:none;padding:11px 12px;border-radius:7px;font-size:14px}}nav a:hover{{background:#1d4269;color:white}}.side-note{{margin-top:auto;border-top:1px solid #284969;padding:20px 10px 0;font-size:12px;color:#91a8c2;line-height:1.5}}main{{padding:42px;max-width:1500px;width:100%;margin:auto}}h1,h2,p{{margin-top:0}}h1{{font-size:29px;letter-spacing:-.6px;margin-bottom:8px;color:#172b4d}}h2{{font-size:18px;margin-bottom:4px}}p{{color:var(--muted);line-height:1.55}}.eyebrow{{font-size:11px;font-weight:800;letter-spacing:1.25px;color:var(--blue);margin-bottom:7px}}.hero,.page-title{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;margin-bottom:28px}}.hero{{background:linear-gradient(115deg,#e7f3ff,#f9fcff);border:1px solid #d9eafd;border-radius:14px;padding:28px 30px}}.hero h1{{font-size:28px}}.button{{display:inline-block;align-self:center;white-space:nowrap;border:0;border-radius:7px;background:var(--blue);color:white;text-decoration:none;padding:10px 15px;font-size:14px;font-weight:700;cursor:pointer}}.button:hover{{background:#0d56aa}}.metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:26px}}.metrics article,.panel{{background:white;border:1px solid var(--line);border-radius:10px}}.metrics article{{padding:19px}}.metrics span{{display:block;color:var(--muted);font-size:13px}}.metrics strong{{display:block;font-size:30px;color:#172b4d;margin:5px 0 10px}}.metrics a,.section-heading a,.actions a,.subtle-link{{color:var(--blue);font-size:13px;text-decoration:none;font-weight:650}}.panel{{padding:22px}}.section-heading{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}}.section-heading p{{font-size:13px;margin:0}}.table-wrap{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:13px;min-width:680px}}th{{color:#667085;text-align:left;background:#f8fafc;font-size:11px;letter-spacing:.4px;text-transform:uppercase;padding:11px 12px;border-bottom:1px solid var(--line)}}td{{padding:13px 12px;border-bottom:1px solid #edf0f4;vertical-align:middle}}tbody tr:last-child td{{border-bottom:0}}td strong{{display:block;color:#27364d;font-size:13px}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:3px}}.badge{{display:inline-block;padding:4px 8px;border-radius:20px;background:var(--sky);color:#1253a0;font-size:11px;font-weight:750}}.actions{{white-space:nowrap}}.delete-form{{display:inline}}.delete-form button,.link-button{{border:0;background:transparent;color:#c2413b;cursor:pointer;font:inherit;font-size:13px;margin-left:10px;padding:0}}.inline-form{{display:flex;align-items:center;gap:4px}}.inline-form select{{min-width:95px;padding:5px;font-size:12px}}.link-button{{color:var(--blue);margin:0;font-weight:650}}.muted{{color:var(--muted);text-align:center;padding:30px}}.form-panel{{max-width:850px}}.form-grid{{display:grid;grid-template-columns:1fr 1fr;gap:17px}}label{{font-size:13px;font-weight:700;color:#374151;display:grid;gap:7px}}label.wide,.wide{{grid-column:1 / -1}}input,select,textarea{{width:100%;border:1px solid #cfd8e3;border-radius:6px;padding:10px 11px;font:inherit;font-size:14px;color:#1f2937;background:white}}textarea{{min-height:100px;resize:vertical}}input:focus,select:focus,textarea:focus{{outline:2px solid #b9dcff;border-color:#4a9af0}}.form-actions{{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin-top:5px}}.form-actions a{{color:var(--muted);font-size:14px;text-decoration:none}}.empty{{max-width:620px;background:white;border:1px solid var(--line);margin:80px auto;padding:35px;border-radius:10px}}@media(max-width:900px){{.shell{{display:block}}aside{{padding:14px;display:block}}.brand{{padding:0 0 12px}}nav{{display:flex;overflow:auto}}nav a{{white-space:nowrap}}.side-note{{display:none}}main{{padding:24px 16px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}@media(max-width:560px){{.metrics{{grid-template-columns:1fr}}.hero,.page-title{{display:block}}.hero .button,.page-title .button,.subtle-link{{margin-top:12px}}.form-grid{{grid-template-columns:1fr}}label.wide,.wide{{grid-column:auto}}.panel{{padding:14px}}}}</style></head><body><div class=\"shell\"><aside><div class=\"brand\"><b>TF</b><div>TalentFlow<small>AGÊNCIA DE EMPREGOS</small></div></div><nav><a href=\"/\">▦ &nbsp; Painel</a><a href=\"/candidates\">♙ &nbsp; Candidatos</a><a href=\"/employers\">▣ &nbsp; Empresas</a><a href=\"/jobs\">▤ &nbsp; Vagas</a><a href=\"/applications\">◎ &nbsp; Processos seletivos</a><a href=\"/interviews\">◷ &nbsp; Entrevistas</a></nav><div class=\"side-note\">Gestão integrada de talentos<br>e oportunidades.</div></aside><main>{content}</main></div></body></html>")
+    :root{{--navy:#102a43;--blue:#1368ce;--sky:#eaf4ff;--ink:#1f2937;--muted:#6b7280;--line:#e5eaf0;--bg:#f6f8fb;--green:#e7f7ee;--amber:#fff4dd}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}}.shell{{display:grid;grid-template-columns:244px 1fr;min-height:100vh}}aside{{background:var(--navy);color:#dbeafe;padding:28px 16px;display:flex;flex-direction:column}}.brand{{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800;color:white;padding:0 10px 30px}}.brand b{{display:grid;place-items:center;background:#38bdf8;color:#082f49;border-radius:8px;width:30px;height:30px}}.brand small{{display:block;color:#91a8c2;font-size:10px;letter-spacing:1px;font-weight:700}}nav{{display:grid;gap:5px}}nav a{{color:#c5d5e8;text-decoration:none;padding:11px 12px;border-radius:7px;font-size:14px}}nav a:hover{{background:#1d4269;color:white}}.side-note{{margin-top:auto;border-top:1px solid #284969;padding:20px 10px 0;font-size:12px;color:#91a8c2;line-height:1.5}}main{{padding:42px;max-width:1500px;width:100%;margin:auto}}h1,h2,p{{margin-top:0}}h1{{font-size:29px;letter-spacing:-.6px;margin-bottom:8px;color:#172b4d}}h2{{font-size:18px;margin-bottom:4px}}p{{color:var(--muted);line-height:1.55}}.eyebrow{{font-size:11px;font-weight:800;letter-spacing:1.25px;color:var(--blue);margin-bottom:7px}}.hero,.page-title{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;margin-bottom:28px}}.hero{{background:linear-gradient(115deg,#e7f3ff,#f9fcff);border:1px solid #d9eafd;border-radius:14px;padding:28px 30px}}.hero h1{{font-size:28px}}.button{{display:inline-block;align-self:center;white-space:nowrap;border:0;border-radius:7px;background:var(--blue);color:white;text-decoration:none;padding:10px 15px;font-size:14px;font-weight:700;cursor:pointer}}.button:hover{{background:#0d56aa}}.metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:26px}}.metrics article,.panel{{background:white;border:1px solid var(--line);border-radius:10px}}.metrics article{{padding:19px}}.metrics span{{display:block;color:var(--muted);font-size:13px}}.metrics strong{{display:block;font-size:30px;color:#172b4d;margin:5px 0 10px}}.metrics a,.section-heading a,.actions a,.subtle-link{{color:var(--blue);font-size:13px;text-decoration:none;font-weight:650}}.panel{{padding:22px}}.section-heading{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}}.section-heading p{{font-size:13px;margin:0}}.table-wrap{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:13px;min-width:680px}}th{{color:#667085;text-align:left;background:#f8fafc;font-size:11px;letter-spacing:.4px;text-transform:uppercase;padding:11px 12px;border-bottom:1px solid var(--line)}}td{{padding:13px 12px;border-bottom:1px solid #edf0f4;vertical-align:middle}}tbody tr:last-child td{{border-bottom:0}}td strong{{display:block;color:#27364d;font-size:13px}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:3px}}.badge{{display:inline-block;padding:4px 8px;border-radius:20px;background:var(--sky);color:#1253a0;font-size:11px;font-weight:750}}.actions{{white-space:nowrap}}.delete-form{{display:inline}}.delete-form button,.link-button{{border:0;background:transparent;color:#c2413b;cursor:pointer;font:inherit;font-size:13px;margin-left:10px;padding:0}}.inline-form{{display:flex;align-items:center;gap:4px}}.inline-form select{{min-width:95px;padding:5px;font-size:12px}}.link-button{{color:var(--blue);margin:0;font-weight:650}}.muted{{color:var(--muted);text-align:center;padding:30px}}.form-panel{{max-width:850px}}.form-grid{{display:grid;grid-template-columns:1fr 1fr;gap:17px}}label{{font-size:13px;font-weight:700;color:#374151;display:grid;gap:7px}}label.wide,.wide{{grid-column:1 / -1}}input,select,textarea{{width:100%;border:1px solid #cfd8e3;border-radius:6px;padding:10px 11px;font:inherit;font-size:14px;color:#1f2937;background:white}}textarea{{min-height:100px;resize:vertical}}input:focus,select:focus,textarea:focus{{outline:2px solid #b9dcff;border-color:#4a9af0}}.form-actions{{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin-top:5px}}.form-actions a{{color:var(--muted);font-size:14px;text-decoration:none}}.history{{border-top:1px solid var(--line);margin-top:28px;padding-top:24px}}.history ul{{list-style:none;padding:0;margin:0;display:grid;gap:10px}}.history li{{display:flex;justify-content:space-between;gap:16px;background:#f8fafc;border:1px solid #edf0f4;border-radius:8px;padding:12px 14px}}.history li p{{margin:4px 0 0;font-size:13px}}.history li small{{display:block;color:var(--muted);font-size:11px;margin-top:5px;text-align:right}}.empty{{max-width:620px;background:white;border:1px solid var(--line);margin:80px auto;padding:35px;border-radius:10px}}@media(max-width:900px){{.shell{{display:block}}aside{{padding:14px;display:block}}.brand{{padding:0 0 12px}}nav{{display:flex;overflow:auto}}nav a{{white-space:nowrap}}.side-note{{display:none}}main{{padding:24px 16px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}@media(max-width:560px){{.metrics{{grid-template-columns:1fr}}.hero,.page-title{{display:block}}.hero .button,.page-title .button,.subtle-link{{margin-top:12px}}.form-grid{{grid-template-columns:1fr}}label.wide,.wide{{grid-column:auto}}.panel{{padding:14px}}.history li{{display:block}}.history li small{{text-align:left}}}}</style></head><body><div class=\"shell\"><aside><div class=\"brand\"><b>TF</b><div>TalentFlow<small>AGÊNCIA DE EMPREGOS</small></div></div><nav><a href=\"/\">▦ &nbsp; Painel</a><a href=\"/candidates\">♙ &nbsp; Candidatos</a><a href=\"/employers\">▣ &nbsp; Empresas</a><a href=\"/jobs\">▤ &nbsp; Vagas</a><a href=\"/applications\">◎ &nbsp; Processos seletivos</a><a href=\"/interviews\">◷ &nbsp; Entrevistas</a></nav><div class=\"side-note\">Gestão integrada de talentos<br>e oportunidades.</div></aside><main>{content}</main></div></body></html>")
 }
 
 fn required(values: &[&str]) -> Result<(), AppError> {
@@ -721,6 +817,35 @@ fn required(values: &[&str]) -> Result<(), AppError> {
         return Err(AppError::Validation(
             "Todos os campos obrigatórios precisam ser preenchidos.".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn limited(value: &str, field: &str, maximum: usize) -> Result<(), AppError> {
+    if value.trim().chars().count() > maximum {
+        return Err(AppError::Validation(format!(
+            "O campo {field} deve ter no máximo {maximum} caracteres."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_email(value: &str) -> Result<(), AppError> {
+    let email = value.trim();
+    let mut parts = email.split('@');
+    let local = parts.next().unwrap_or_default();
+    let domain = parts.next().unwrap_or_default();
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') || parts.next().is_some() {
+        return Err(AppError::Validation(
+            "Informe um endereço de e-mail válido.".to_string(),
+        ));
+    }
+    limited(email, "e-mail", 254)
+}
+
+fn validate_text_limits(values: &[(&str, &str, usize)]) -> Result<(), AppError> {
+    for (value, field, maximum) in values {
+        limited(value, field, *maximum)?;
     }
     Ok(())
 }
@@ -743,6 +868,14 @@ fn validate_candidate(form: &CandidateForm) -> Result<(), AppError> {
         &form.city,
         &form.specialty,
     ])?;
+    validate_email(&form.email)?;
+    validate_text_limits(&[
+        (&form.full_name, "nome", 160),
+        (&form.phone, "telefone", 40),
+        (&form.city, "cidade", 120),
+        (&form.specialty, "especialidade", 160),
+        (&form.notes, "observações", 4_000),
+    ])?;
     if form.experience_years < 0 {
         return Err(AppError::Validation(
             "Os anos de experiência não podem ser negativos.".to_string(),
@@ -762,6 +895,16 @@ fn validate_employer(form: &EmployerForm) -> Result<(), AppError> {
         &form.phone,
         &form.city,
         &form.industry,
+    ])?;
+    validate_email(&form.email)?;
+    validate_text_limits(&[
+        (&form.company_name, "empresa", 180),
+        (&form.contact_name, "contato", 160),
+        (&form.phone, "telefone", 40),
+        (&form.city, "cidade", 120),
+        (&form.industry, "segmento", 120),
+        (&form.cnpj, "CNPJ", 32),
+        (&form.notes, "observações", 4_000),
     ])
 }
 
@@ -778,6 +921,13 @@ fn validate_job(form: &JobForm) -> Result<(), AppError> {
         &form.salary_range,
         &form.description,
     ])?;
+    validate_text_limits(&[
+        (&form.title, "título da vaga", 180),
+        (&form.location, "localidade", 160),
+        (&form.contract_type, "tipo de contrato", 80),
+        (&form.salary_range, "faixa salarial", 100),
+        (&form.description, "descrição", 8_000),
+    ])?;
     choice(
         &form.status,
         &["Aberta", "Pausada", "Preenchida", "Cancelada"],
@@ -790,6 +940,7 @@ fn validate_application(form: &ApplicationForm) -> Result<(), AppError> {
             "Selecione um candidato e uma vaga válidos.".to_string(),
         ));
     }
+    limited(&form.notes, "observações", 4_000)?;
     choice(
         &form.stage,
         &["Triagem", "Entrevista", "Proposta", "Contratado", "Recusado"],
@@ -806,6 +957,16 @@ fn validate_interview(form: &InterviewForm) -> Result<(), AppError> {
         &form.scheduled_at,
         &form.interview_type,
         &form.interviewer,
+    ])?;
+    if !form.scheduled_at.contains('T') || form.scheduled_at.len() > 32 {
+        return Err(AppError::Validation(
+            "Informe uma data e horário de entrevista válidos.".to_string(),
+        ));
+    }
+    validate_text_limits(&[
+        (&form.interview_type, "formato", 100),
+        (&form.interviewer, "entrevistador(a)", 160),
+        (&form.notes, "observações", 4_000),
     ])?;
     choice(&form.status, &["Agendada", "Realizada", "Cancelada"])
 }
@@ -844,6 +1005,25 @@ fn options(values: &[&str], selected: &str) -> String {
 fn badge(value: &str) -> String { format!("<span class=\"badge\">{}</span>", esc(value)) }
 fn delete_form(action: &str) -> String { format!("<form class=\"delete-form\" method=\"post\" action=\"{action}\"><button type=\"submit\">Excluir</button></form>") }
 
+async fn add_application_event(
+    connection: &mut SqliteConnection,
+    application_id: i64,
+    stage: &str,
+    event_type: &str,
+    details: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO application_events (application_id, stage, event_type, details) VALUES (?, ?, ?, ?)",
+    )
+    .bind(application_id)
+    .bind(stage)
+    .bind(event_type)
+    .bind(details)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 async fn seed_demo_data(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT OR IGNORE INTO employers (company_name, contact_name, email, phone, city, industry, cnpj, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind("Inova Tecnologia").bind("Marina Costa").bind("contato@inovatecnologia.demo").bind("(11) 3333-1000").bind("São Paulo, SP").bind("Tecnologia").bind("12.345.678/0001-90").bind("Cliente demonstrativo com vagas de tecnologia.").execute(pool).await?;
@@ -868,6 +1048,33 @@ async fn seed_demo_data(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT OR IGNORE INTO applications (candidate_id, job_id, stage, notes) VALUES (?, ?, ?, ?)")
         .bind(carlos).bind(sales_job).bind("Triagem").bind("Aguardando retorno sobre disponibilidade.").execute(pool).await?;
     let ana_application: i64 = sqlx::query_scalar("SELECT id FROM applications WHERE candidate_id = ? AND job_id = ?").bind(ana).bind(rust_job).fetch_one(pool).await?;
+    let carlos_application: i64 = sqlx::query_scalar("SELECT id FROM applications WHERE candidate_id = ? AND job_id = ?").bind(carlos).bind(sales_job).fetch_one(pool).await?;
+    sqlx::query(
+        "INSERT INTO application_events (application_id, stage, event_type, details)
+         SELECT id, stage, 'Criado', 'Processo demonstrativo criado.'
+         FROM applications
+         WHERE id = ? AND NOT EXISTS (
+             SELECT 1 FROM application_events
+             WHERE application_id = ? AND event_type = 'Criado'
+         )",
+    )
+    .bind(ana_application)
+    .bind(ana_application)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO application_events (application_id, stage, event_type, details)
+         SELECT id, stage, 'Criado', 'Processo demonstrativo criado.'
+         FROM applications
+         WHERE id = ? AND NOT EXISTS (
+             SELECT 1 FROM application_events
+             WHERE application_id = ? AND event_type = 'Criado'
+         )",
+    )
+    .bind(carlos_application)
+    .bind(carlos_application)
+    .execute(pool)
+    .await?;
     sqlx::query("INSERT OR IGNORE INTO interviews (application_id, scheduled_at, interview_type, interviewer, status, notes) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(ana_application).bind("2025-01-15T14:30").bind("Entrevista online").bind("Marina Costa").bind("Agendada").bind("Enviar convite de videochamada antes da reunião.").execute(pool).await?;
     Ok(())

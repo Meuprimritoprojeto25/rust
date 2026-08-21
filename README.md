@@ -9,9 +9,12 @@ Aplicação web em Rust para a operação diária de uma agência de empregos. E
 - Cadastro, edição e exclusão de **empresas** e seus contatos.
 - Cadastro, edição e exclusão de **vagas**, associadas obrigatoriamente a uma empresa.
 - Criação e acompanhamento de **processos seletivos**, com etapas de triagem a contratação.
+- Histórico auditável de cada mudança de etapa do processo seletivo.
 - Agenda de **entrevistas** e atualização de sua situação.
 - Integridade referencial no banco: exclusões em cascata preservam a consistência dos processos relacionados.
 - Auditoria centralizada: `created_at` é preenchido pelo banco e `updated_at` é atualizado por gatilhos SQLite.
+- Validações no servidor para campos obrigatórios, tamanho de dados, e-mail, status e relacionamentos.
+- Endpoint de disponibilidade `GET /health`, que retorna `204` apenas quando a conexão com o banco está operacional.
 
 ## Stack
 
@@ -32,6 +35,8 @@ Abra [http://localhost:3000](http://localhost:3000). A rota `/` é o painel prin
 
 Na primeira inicialização, o arquivo SQLite `agencia_empregos.db` é criado automaticamente, as migrações em `migrations/` são aplicadas e uma massa demonstrativa idempotente é inserida: duas empresas, dois candidatos, duas vagas, dois processos e uma entrevista.
 
+> Ao usar um caminho em subdiretório para `DATABASE_URL`, crie o diretório pai antes de iniciar a aplicação. O SQLite cria o arquivo do banco, mas não cria diretórios intermediários.
+
 ## Configuração
 
 As configurações abaixo são opcionais:
@@ -50,6 +55,6 @@ DATABASE_URL=sqlite:data/agencia.db PORT=8080 cargo run
 
 ## Modelo de dados e consistência
 
-`employers`, `candidates`, `jobs`, `applications` e `interviews` são criadas pelas migrações versionadas. E-mails de empresas e candidatos são únicos; uma candidatura só pode existir uma vez para o mesmo candidato e vaga; os valores de status e etapas são protegidos por `CHECK`; relações obrigatórias possuem chaves estrangeiras ativas em todas as conexões SQLite.
+`employers`, `candidates`, `jobs`, `applications`, `interviews` e `application_events` são criadas pelas migrações versionadas. E-mails de empresas e candidatos são únicos; uma candidatura só pode existir uma vez para o mesmo candidato e vaga; os valores de status e etapas são protegidos por `CHECK`; relações obrigatórias possuem chaves estrangeiras ativas em todas as conexões SQLite. Alterações de etapa são gravadas junto com o processo em uma transação, mantendo o histórico consistente mesmo em caso de falha.
 
 Os dados de demonstração são criados no bootstrap por comandos `INSERT OR IGNORE`, portanto reiniciar a aplicação não duplica a massa e o banco vazio inicia sem intervenção manual.
